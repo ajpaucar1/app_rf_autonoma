@@ -1,3 +1,4 @@
+// lib/main.dart
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
@@ -22,37 +23,40 @@ Color rssiColor(double rssi) {
   return Colors.blue;
 }
 
-class TechProfile {
-  final double freq;
-  final double power;
-  final double gtx;
-  const TechProfile(this.freq, this.power, this.gtx);
+Color statusColor(LinkStatus s) {
+  switch (s) {
+    case LinkStatus.excelente:
+      return Colors.green.shade800;
+    case LinkStatus.viable:
+      return Colors.lightGreen;
+    case LinkStatus.critico:
+      return Colors.orange;
+    case LinkStatus.noViable:
+      return Colors.red;
+  }
 }
 
-const Map<String, TechProfile> kTechProfiles = {
-  'WiFi 2.4 GHz': TechProfile(2400, 20, 3),
-  'WiFi 5 GHz': TechProfile(5200, 23, 4),
-  'LTE/4G 700 MHz': TechProfile(700, 43, 15),
-  'LTE/4G 1800 MHz': TechProfile(1800, 43, 15),
-  'LoRa 915 MHz': TechProfile(915, 20, 2),
-  'Sigfox 902 MHz': TechProfile(902, 22, 3),
-};
-
-/// Configuración del estudio. Valores por defecto = prueba de concepto
-/// (WiFi 2.4 GHz, Log-Distance, urbano, radio 2 km).
+/// Configuración del estudio. Valores por defecto = perfil WiFi 2.4 GHz
+/// del catálogo de la PaaS, modelo Log-Distance, radio 1 km.
 class StudyConfig {
   String technology = 'WiFi 2.4 GHz';
   PropagationModel model = PropagationModel.logDistance;
   double frequencyMhz = 2400;
   double txPowerDbm = 20;
   double txGainDbi = 3;
-  double rxGainDbi = 4;
-  double radiusKm = 2.0;
+  double rxGainDbi = 3;
+  double radiusKm = 1.0;
   double exponent = 3.0;
-  double txHeightM = 30;
+  double txHeightM = 3;
   double rxHeightM = 1.5;
   Environment environment = Environment.urbano;
   CitySize citySize = CitySize.mediana;
+  // Balance de enlace
+  double sensitivityDbm = -90;
+  double requiredMarginDb = 10;
+  double txLossesDb = 0;
+  double rxLossesDb = 0;
+  double additionalLossesDb = 0;
 
   StudyConfig();
 
@@ -68,7 +72,12 @@ class StudyConfig {
     ..txHeightM = txHeightM
     ..rxHeightM = rxHeightM
     ..environment = environment
-    ..citySize = citySize;
+    ..citySize = citySize
+    ..sensitivityDbm = sensitivityDbm
+    ..requiredMarginDb = requiredMarginDb
+    ..txLossesDb = txLossesDb
+    ..rxLossesDb = rxLossesDb
+    ..additionalLossesDb = additionalLossesDb;
 
   PropagationParams toParams() => PropagationParams(
         frequencyMhz: frequencyMhz,
@@ -78,6 +87,31 @@ class StudyConfig {
         citySize: citySize,
         pathLossExponent: exponent,
       );
+
+  LinkParams toLink() => LinkParams(
+        txPowerDbm: txPowerDbm,
+        txGainDbi: txGainDbi,
+        rxGainDbi: rxGainDbi,
+        txLossesDb: txLossesDb,
+        rxLossesDb: rxLossesDb,
+        additionalLossesDb: additionalLossesDb,
+        sensitivityDbm: sensitivityDbm,
+        requiredMarginDb: requiredMarginDb,
+      );
+
+  /// Avisos del modelo de propagación + avisos de la tecnología.
+  List<String> warnings() => [
+        ...rangeWarnings(model, toParams(), radiusKm),
+        ...techWarnings(
+          technology,
+          frequencyMhz: frequencyMhz,
+          txPowerDbm: txPowerDbm,
+          txHeightM: txHeightM,
+          rxHeightM: rxHeightM,
+          txGainDbi: txGainDbi,
+          rxGainDbi: rxGainDbi,
+        ),
+      ];
 }
 
 // ---------------- App ----------------
@@ -110,7 +144,7 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
   LatLng _tx = const LatLng(-0.176774, -78.485212);
   StudyConfig _cfg = StudyConfig();
   CoverageResult? _result;
-  List<CircleMarker> _circles = [];
+  bool _byStatus = true; // colorear por estado del enlace (true) o por RSSI
   double? _calcMs; // tiempo real de cálculo en el dispositivo
   DateTime? _calcAt; // momento del último cálculo
 
@@ -120,27 +154,30 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
       txLat: _tx.latitude,
       txLon: _tx.longitude,
       radiusKm: _cfg.radiusKm,
-      txPowerDbm: _cfg.txPowerDbm,
-      txGainDbi: _cfg.txGainDbi,
-      rxGainDbi: _cfg.rxGainDbi,
       model: _cfg.model,
       params: _cfg.toParams(),
+      link: _cfg.toLink(),
     );
     sw.stop();
-    final circles = r.cells
+    setState(() {
+      _result = r;
+      _calcMs = sw.elapsedMicroseconds / 1000.0;
+      _calcAt = DateTime.now();
+    });
+  }
+
+  List<CircleMarker> _buildCircles() {
+    final r = _result;
+    if (r == null) return const [];
+    return r.cells
         .map((c) => CircleMarker(
               point: LatLng(c.lat, c.lon),
               radius: r.cellRadiusM,
               useRadiusInMeter: true,
-              color: rssiColor(c.rssiDbm).withAlpha(150),
+              color: (_byStatus ? statusColor(c.status) : rssiColor(c.rssiDbm))
+                  .withAlpha(150),
             ))
         .toList();
-    setState(() {
-      _result = r;
-      _circles = circles;
-      _calcMs = sw.elapsedMicroseconds / 1000.0;
-      _calcAt = DateTime.now();
-    });
   }
 
   Future<void> _openConfig() async {
@@ -169,8 +206,8 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
     final calcAt = _calcAt;
     final now = DateTime.now();
     final pdf = pw.Document();
-    final warnings =
-        rangeWarnings(_cfg.model, _cfg.toParams(), _cfg.radiusKm);
+    final warnings = _cfg.warnings();
+    final link = _cfg.toLink();
     final isHata = _cfg.model == PropagationModel.okumuraHata ||
         _cfg.model == PropagationModel.cost231Hata;
 
@@ -216,6 +253,10 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
       ['Potencia Tx', '${fmtNum(_cfg.txPowerDbm)} dBm'],
       ['Ganancia Tx', '${fmtNum(_cfg.txGainDbi)} dBi'],
       ['Ganancia Rx', '${fmtNum(_cfg.rxGainDbi)} dBi'],
+      ['Pérdidas Tx / Rx / adicionales',
+        '${fmtNum(_cfg.txLossesDb)} / ${fmtNum(_cfg.rxLossesDb)} / ${fmtNum(_cfg.additionalLossesDb)} dB'],
+      ['Sensibilidad del receptor', '${fmtNum(_cfg.sensitivityDbm)} dBm'],
+      ['Margen requerido', '${fmtNum(_cfg.requiredMarginDb)} dB'],
       ['Radio de estudio', '${fmtNum(_cfg.radiusKm)} km'],
       if (_cfg.model == PropagationModel.logDistance)
         ['Exponente de pérdida n', fmtNum(_cfg.exponent)],
@@ -227,7 +268,15 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
       ],
     ];
 
-    // 3. Resultados y 4. distribución, calculados a partir de las celdas
+    // 3. Balance de enlace (independiente de la distancia)
+    final budgetRows = <List<String>>[
+      ['Magnitud', 'Valor'],
+      ['PIRE', '${link.eirpDbm.toStringAsFixed(2)} dBm'],
+      ['Pérdida máxima admisible (PLmax)',
+        '${link.maxPathLossDb.toStringAsFixed(2)} dB'],
+    ];
+
+    // 4-6. Resultados y distribuciones, calculados a partir de las celdas
     final total = r?.cells.length ?? 0;
     final counts = List<int>.filled(5, 0);
     if (r != null) {
@@ -252,6 +301,9 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
       '-95 a -110 dBm',
       '< -110 dBm',
     ];
+    String pct(int n) =>
+        total > 0 ? (n * 100 / total).toStringAsFixed(1) : '0.0';
+
     final resultRows = r == null
         ? <List<String>>[]
         : <List<String>>[
@@ -260,30 +312,47 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
             ['Radio de cada celda', '${r.cellRadiusM.toStringAsFixed(1)} m'],
             ['RSSI máximo', '${r.maxRssi.toStringAsFixed(2)} dBm'],
             ['RSSI mínimo', '${r.minRssi.toStringAsFixed(2)} dBm'],
+            ['Cobertura útil (Viable + Excelente)',
+              '${r.usefulPct.toStringAsFixed(1)} % de las celdas'],
+            [
+              'Alcance útil estimado (rejilla)',
+              r.maxUsefulDistKm != null
+                  ? '${r.maxUsefulDistKm!.toStringAsFixed(2)} km'
+                  : 'Sin celdas útiles'
+            ],
             [
               'Tiempo de cálculo en el dispositivo',
               calcMs != null ? '${calcMs.toStringAsFixed(1)} ms' : 'N/D'
             ],
             ['Fecha del cálculo', calcAt != null ? _fmtDate(calcAt) : 'N/D'],
           ];
+    final statusRows = <List<String>>[
+      ['Estado del enlace', 'Celdas', '% de celdas'],
+      for (final s in LinkStatus.values)
+        [
+          s.label,
+          '${r?.statusCounts[s] ?? 0}',
+          pct(r?.statusCounts[s] ?? 0)
+        ],
+    ];
     final distRows = <List<String>>[
       ['Rango RSSI', 'Celdas', '% de celdas'],
-      for (var i = 0; i < 5; i++)
-        [
-          bands[i],
-          '${counts[i]}',
-          total > 0 ? (counts[i] * 100 / total).toStringAsFixed(1) : '0.0'
-        ],
+      for (var i = 0; i < 5; i++) [bands[i], '${counts[i]}', pct(counts[i])],
     ];
 
     const limits = [
       'El cálculo se ejecuta íntegramente en el dispositivo con los modelos '
-          'de propagación trasladados desde la PaaS; no requiere servidor.',
+          'de propagación y el balance de enlace trasladados desde la PaaS; '
+          'no requiere servidor.',
+      'Criterio de estado (igual que la PaaS): margen < 0 dB No viable; '
+          'menor que el requerido Crítico; hasta 10 dB por encima Viable; '
+          'más de 10 dB por encima Excelente.',
       'El mapa base (OpenStreetMap) necesita Internet. Sin conexión, el '
           'cálculo funciona, pero no se muestra el fondo del mapa.',
       'Los modelos son empíricos: no consideran el relieve del terreno ni '
           'la línea de vista (LOS).',
-      'Los perfiles de tecnología son valores de referencia.',
+      'Los perfiles de tecnología son valores de referencia del catálogo de '
+          'la PaaS; no sustituyen la hoja de datos del equipo real.',
       'Este informe no incluye una captura del mapa.',
     ];
 
@@ -316,7 +385,9 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
           table(generalRows),
           section('2. Parámetros del estudio'),
           table(paramRows),
-          section('3. Resultados'),
+          section('3. Balance de enlace'),
+          table(budgetRows),
+          section('4. Resultados'),
           if (r == null)
             pw.Text(
                 'No se ha ejecutado el cálculo. Pulse "Calcular" antes de '
@@ -324,12 +395,14 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
                 style: cellStyle)
           else ...[
             table(resultRows),
-            section('4. Distribución del RSSI en el área de estudio'),
+            section('5. Estado del enlace en el área de estudio'),
+            table(statusRows),
+            section('6. Distribución del RSSI en el área de estudio'),
             table(distRows),
           ],
           if (warnings.isNotEmpty) ...[
-            section('Advertencias del modelo'),
-            for (final w in warnings) pw.Bullet(text: '$w', style: cellStyle),
+            section('Advertencias'),
+            for (final w in warnings) pw.Bullet(text: w, style: cellStyle),
           ],
           section('Alcance y limitaciones'),
           for (final t in limits) pw.Bullet(text: t, style: cellStyle),
@@ -358,20 +431,36 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
                     fontWeight: FontWeight.bold, color: Colors.indigo)),
             const SizedBox(height: 2),
             Text(
-                '${fmtNum(_cfg.frequencyMhz)} MHz · ${fmtNum(_cfg.txPowerDbm)} dBm · radio ${fmtNum(_cfg.radiusKm)} km',
+                '${fmtNum(_cfg.frequencyMhz)} MHz · ${fmtNum(_cfg.txPowerDbm)} dBm · '
+                'S ${fmtNum(_cfg.sensitivityDbm)} dBm · radio ${fmtNum(_cfg.radiusKm)} km',
                 style: const TextStyle(fontSize: 12)),
             Text(
                 'Tx: ${_tx.latitude.toStringAsFixed(5)}, ${_tx.longitude.toStringAsFixed(5)}',
                 style: const TextStyle(fontSize: 11, color: Colors.grey)),
-            if (r != null)
+            if (r != null) ...[
               Text(
-                  'RSSI máx ${r.maxRssi.toStringAsFixed(1)} dBm · mín ${r.minRssi.toStringAsFixed(1)} dBm · ${r.cells.length} celdas',
+                  'Cobertura útil: ${r.usefulPct.toStringAsFixed(1)} % · '
+                  'alcance ${r.maxUsefulDistKm != null ? '${r.maxUsefulDistKm!.toStringAsFixed(2)} km' : '—'} · '
+                  'PLmax ${_cfg.toLink().maxPathLossDb.toStringAsFixed(1)} dB',
                   style: const TextStyle(
                       fontSize: 12, fontWeight: FontWeight.w600)),
+              Text(
+                  'RSSI máx ${r.maxRssi.toStringAsFixed(1)} dBm · mín ${r.minRssi.toStringAsFixed(1)} dBm · ${r.cells.length} celdas',
+                  style: const TextStyle(fontSize: 11)),
+            ],
             for (final w in warnings)
               Text('⚠ $w',
                   style: const TextStyle(fontSize: 11, color: Colors.orange)),
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
+            SegmentedButton<bool>(
+              segments: const [
+                ButtonSegment(value: true, label: Text('Estado del enlace')),
+                ButtonSegment(value: false, label: Text('RSSI')),
+              ],
+              selected: {_byStatus},
+              onSelectionChanged: (s) => setState(() => _byStatus = s.first),
+            ),
+            const SizedBox(height: 6),
             Row(
               children: [
                 Expanded(
@@ -409,8 +498,7 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final warnings =
-        rangeWarnings(_cfg.model, _cfg.toParams(), _cfg.radiusKm);
+    final warnings = _cfg.warnings();
 
     return Scaffold(
       appBar: AppBar(
@@ -435,7 +523,6 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
                 setState(() {
                   _tx = point;
                   _result = null;
-                  _circles = [];
                 });
               },
             ),
@@ -444,7 +531,7 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
                 urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
                 userAgentPackageName: 'com.example.app_rf_autonoma',
               ),
-              CircleLayer(circles: _circles),
+              CircleLayer(circles: _buildCircles()),
               MarkerLayer(
                 markers: [
                   Marker(
@@ -472,7 +559,8 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
             ),
           ),
           if (_result != null)
-            Positioned(top: 8, right: 8, child: const _Legend()),
+            Positioned(
+                top: 8, right: 8, child: _Legend(byStatus: _byStatus)),
           Positioned(
             left: 8,
             right: 8,
@@ -488,7 +576,8 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
 // ---------------- Leyenda ----------------
 
 class _Legend extends StatelessWidget {
-  const _Legend();
+  final bool byStatus;
+  const _Legend({required this.byStatus});
 
   Widget _row(Color c, String label) => Padding(
         padding: const EdgeInsets.symmetric(vertical: 1),
@@ -514,16 +603,25 @@ class _Legend extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text('RSSI (dBm)',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11)),
-          const SizedBox(height: 4),
-          _row(Colors.red, '≥ -65'),
-          _row(Colors.orange, '-65 a -80'),
-          _row(Colors.yellow, '-80 a -95'),
-          _row(Colors.green, '-95 a -110'),
-          _row(Colors.blue, '< -110'),
-        ],
+        children: byStatus
+            ? [
+                const Text('Estado del enlace',
+                    style:
+                        TextStyle(fontWeight: FontWeight.bold, fontSize: 11)),
+                const SizedBox(height: 4),
+                for (final s in LinkStatus.values) _row(statusColor(s), s.label),
+              ]
+            : [
+                const Text('RSSI (dBm)',
+                    style:
+                        TextStyle(fontWeight: FontWeight.bold, fontSize: 11)),
+                const SizedBox(height: 4),
+                _row(Colors.red, '≥ -65'),
+                _row(Colors.orange, '-65 a -80'),
+                _row(Colors.yellow, '-80 a -95'),
+                _row(Colors.green, '-95 a -110'),
+                _row(Colors.blue, '< -110'),
+              ],
       ),
     );
   }
@@ -549,6 +647,16 @@ class _ConfigSheetState extends State<ConfigSheet> {
   late final TextEditingController _n;
   late final TextEditingController _hb;
   late final TextEditingController _hm;
+  late final TextEditingController _sens;
+  late final TextEditingController _mreq;
+  late final TextEditingController _ltx;
+  late final TextEditingController _lrx;
+  late final TextEditingController _ladic;
+
+  List<TextEditingController> get _all => [
+        _freq, _power, _gtx, _grx, _radius, _n, _hb, _hm,
+        _sens, _mreq, _ltx, _lrx, _ladic,
+      ];
 
   @override
   void initState() {
@@ -562,11 +670,16 @@ class _ConfigSheetState extends State<ConfigSheet> {
     _n = TextEditingController(text: fmtNum(cfg.exponent));
     _hb = TextEditingController(text: fmtNum(cfg.txHeightM));
     _hm = TextEditingController(text: fmtNum(cfg.rxHeightM));
+    _sens = TextEditingController(text: fmtNum(cfg.sensitivityDbm));
+    _mreq = TextEditingController(text: fmtNum(cfg.requiredMarginDb));
+    _ltx = TextEditingController(text: fmtNum(cfg.txLossesDb));
+    _lrx = TextEditingController(text: fmtNum(cfg.rxLossesDb));
+    _ladic = TextEditingController(text: fmtNum(cfg.additionalLossesDb));
   }
 
   @override
   void dispose() {
-    for (final c in [_freq, _power, _gtx, _grx, _radius, _n, _hb, _hm]) {
+    for (final c in _all) {
       c.dispose();
     }
     super.dispose();
@@ -584,16 +697,25 @@ class _ConfigSheetState extends State<ConfigSheet> {
     cfg.exponent = _read(_n, cfg.exponent);
     cfg.txHeightM = _read(_hb, cfg.txHeightM);
     cfg.rxHeightM = _read(_hm, cfg.rxHeightM);
+    cfg.sensitivityDbm = _read(_sens, cfg.sensitivityDbm);
+    cfg.requiredMarginDb = _read(_mreq, cfg.requiredMarginDb);
+    cfg.txLossesDb = _read(_ltx, cfg.txLossesDb);
+    cfg.rxLossesDb = _read(_lrx, cfg.rxLossesDb);
+    cfg.additionalLossesDb = _read(_ladic, cfg.additionalLossesDb);
   }
 
   void _selectTech(String tech) {
-    final p = kTechProfiles[tech];
-    if (p == null) return;
     setState(() {
       cfg.technology = tech;
-      _freq.text = fmtNum(p.freq);
-      _power.text = fmtNum(p.power);
-      _gtx.text = fmtNum(p.gtx);
+      final p = findTechnology(tech);
+      if (p == null) return; // Personalizado: se mantienen los valores
+      _freq.text = fmtNum(p.frequencyMhz);
+      _power.text = fmtNum(p.txPowerDbm);
+      _gtx.text = fmtNum(p.txGainDbi);
+      _grx.text = fmtNum(p.rxGainDbi);
+      _hb.text = fmtNum(p.txHeightM);
+      _hm.text = fmtNum(p.rxHeightM);
+      _sens.text = fmtNum(p.sensitivityDbm);
     });
   }
 
@@ -609,6 +731,19 @@ class _ConfigSheetState extends State<ConfigSheet> {
         onChanged: (_) => setState(() {}),
       );
 
+  Widget _pair(String l1, TextEditingController c1, String l2,
+          TextEditingController c2) =>
+      Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Row(
+          children: [
+            Expanded(child: _numField(l1, c1)),
+            const SizedBox(width: 8),
+            Expanded(child: _numField(l2, c2)),
+          ],
+        ),
+      );
+
   Widget _label(String t) => Padding(
         padding: const EdgeInsets.only(top: 14, bottom: 6),
         child: Text(t, style: const TextStyle(fontWeight: FontWeight.bold)),
@@ -617,9 +752,13 @@ class _ConfigSheetState extends State<ConfigSheet> {
   @override
   Widget build(BuildContext context) {
     _apply();
-    final warnings = rangeWarnings(cfg.model, cfg.toParams(), cfg.radiusKm);
+    final warnings = cfg.warnings();
     final isHata = cfg.model == PropagationModel.okumuraHata ||
         cfg.model == PropagationModel.cost231Hata;
+    final techNames = [
+      for (final t in kTechCatalog) t.name,
+      kCustomTechnology,
+    ];
 
     return Padding(
       padding: EdgeInsets.only(
@@ -634,13 +773,15 @@ class _ConfigSheetState extends State<ConfigSheet> {
           children: [
             const Text('Configurar estudio y modelo RF',
                 style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-            _label('Tecnología'),
+            _label('Tecnología (catálogo de la PaaS)'),
             DropdownButtonFormField<String>(
-              value: cfg.technology,
+              value: techNames.contains(cfg.technology)
+                  ? cfg.technology
+                  : kCustomTechnology,
               isExpanded: true,
               decoration: const InputDecoration(
                   border: OutlineInputBorder(), isDense: true),
-              items: kTechProfiles.keys
+              items: techNames
                   .map((t) => DropdownMenuItem(value: t, child: Text(t)))
                   .toList(),
               onChanged: (v) {
@@ -671,14 +812,7 @@ class _ConfigSheetState extends State<ConfigSheet> {
               _numField('Exponente de pérdida n', _n),
             ],
             if (isHata) ...[
-              Row(
-                children: [
-                  Expanded(child: _numField('Altura Tx (m)', _hb)),
-                  const SizedBox(width: 8),
-                  Expanded(child: _numField('Altura Rx (m)', _hm)),
-                ],
-              ),
-              const SizedBox(height: 8),
+              _pair('Altura Tx (m)', _hb, 'Altura Rx (m)', _hm),
               DropdownButtonFormField<Environment>(
                 value: cfg.environment,
                 isExpanded: true,
@@ -711,24 +845,21 @@ class _ConfigSheetState extends State<ConfigSheet> {
                 child: Text('⚠ $w',
                     style: const TextStyle(fontSize: 11, color: Colors.orange)),
               ),
-            _label('Parámetros comunes'),
-            Row(
-              children: [
-                Expanded(child: _numField('Frecuencia (MHz)', _freq)),
-                const SizedBox(width: 8),
-                Expanded(child: _numField('Potencia Tx (dBm)', _power)),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(child: _numField('Ganancia Tx (dBi)', _gtx)),
-                const SizedBox(width: 8),
-                Expanded(child: _numField('Ganancia Rx (dBi)', _grx)),
-              ],
-            ),
-            const SizedBox(height: 8),
+            _label('Parámetros de radio'),
+            _pair('Frecuencia (MHz)', _freq, 'Potencia Tx (dBm)', _power),
+            _pair('Ganancia Tx (dBi)', _gtx, 'Ganancia Rx (dBi)', _grx),
             _numField('Radio de estudio (km)', _radius),
+            _label('Balance de enlace'),
+            _pair('Sensibilidad Rx (dBm)', _sens, 'Margen requerido (dB)',
+                _mreq),
+            _pair('Pérdidas Tx (dB)', _ltx, 'Pérdidas Rx (dB)', _lrx),
+            _numField('Pérdidas adicionales (dB)', _ladic),
+            const SizedBox(height: 6),
+            Text(
+                'PIRE ${cfg.toLink().eirpDbm.toStringAsFixed(1)} dBm · '
+                'PLmax ${cfg.toLink().maxPathLossDb.toStringAsFixed(1)} dB',
+                style: const TextStyle(
+                    fontSize: 12, fontWeight: FontWeight.w600)),
             const SizedBox(height: 16),
             Row(
               children: [
