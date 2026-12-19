@@ -112,8 +112,11 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
   StudyConfig _cfg = StudyConfig();
   CoverageResult? _result;
   List<CircleMarker> _circles = [];
+  double? _calcMs; // tiempo real de cálculo en el dispositivo
+  DateTime? _calcAt; // momento del último cálculo
 
   void _calculate() {
+    final sw = Stopwatch()..start();
     final r = computeCoverage(
       txLat: _tx.latitude,
       txLon: _tx.longitude,
@@ -124,6 +127,7 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
       model: _cfg.model,
       params: _cfg.toParams(),
     );
+    sw.stop();
     final circles = r.cells
         .map((c) => CircleMarker(
               point: LatLng(c.lat, c.lon),
@@ -135,6 +139,8 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
     setState(() {
       _result = r;
       _circles = circles;
+      _calcMs = sw.elapsedMicroseconds / 1000.0;
+      _calcAt = DateTime.now();
     });
   }
 
@@ -151,218 +157,184 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
     }
   }
 
-  // ---------------- Exportar PDF estructurado de 4 páginas ----------------
+  // ---------------- Exportar PDF con datos reales ----------------
+  String _fmtDate(DateTime d) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${d.year}-${two(d.month)}-${two(d.day)} '
+        '${two(d.hour)}:${two(d.minute)}:${two(d.second)}';
+  }
+
   Future<void> _exportPdf() async {
     final r = _result;
+    final calcMs = _calcMs;
+    final calcAt = _calcAt;
+    final now = DateTime.now();
     final pdf = pw.Document();
-    final nowStr = DateTime.now().toIso8601String();
-    const studyId = '864626605de34ac9845410f5efe990c7';
+    final warnings =
+        rangeWarnings(_cfg.model, _cfg.toParams(), _cfg.radiusKm);
+    final isHata = _cfg.model == PropagationModel.okumuraHata ||
+        _cfg.model == PropagationModel.cost231Hata;
 
-    pw.Widget _buildFooter(pw.Context context) {
-      return pw.Container(
-        alignment: pw.Alignment.centerRight,
-        margin: const pw.EdgeInsets.only(top: 10),
-        child: pw.Column(
-          crossAxisAlignment: pw.CrossAxisAlignment.end,
-          children: [
-            pw.Text(
-              "Informe técnico generado desde resultados persistentes del estudio",
-              style: pw.TextStyle(fontSize: 8, color: PdfColors.grey700),
-            ),
-            pw.Text(
-              "Página ${context.pageNumber}",
-              style: pw.TextStyle(fontSize: 8, color: PdfColors.grey700),
-            ),
-          ],
-        ),
-      );
+    const cellStyle = pw.TextStyle(fontSize: 10);
+    final headerStyle =
+        pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold);
+    final border = pw.TableBorder.all(color: PdfColors.grey400, width: 0.5);
+
+    pw.Widget section(String title) => pw.Padding(
+          padding: const pw.EdgeInsets.only(top: 14, bottom: 6),
+          child: pw.Text(title,
+              style: pw.TextStyle(
+                  fontSize: 13,
+                  fontWeight: pw.FontWeight.bold,
+                  color: PdfColors.blue900)),
+        );
+
+    pw.Widget table(List<List<String>> rows) => pw.Table.fromTextArray(
+          border: border,
+          cellStyle: cellStyle,
+          headerStyle: headerStyle,
+          data: rows,
+        );
+
+    // 1. Datos generales
+    final generalRows = <List<String>>[
+      ['Campo', 'Valor'],
+      ['Fecha del informe', _fmtDate(now)],
+      [
+        'Ubicación del transmisor',
+        'Lat ${_tx.latitude.toStringAsFixed(5)}, '
+            'Lon ${_tx.longitude.toStringAsFixed(5)}'
+      ],
+      ['Ejecución del cálculo', 'Local en el dispositivo (sin servidor)'],
+    ];
+
+    // 2. Parámetros realmente usados
+    final paramRows = <List<String>>[
+      ['Parámetro', 'Valor'],
+      ['Tecnología', _cfg.technology],
+      ['Modelo de propagación', _cfg.model.label],
+      ['Frecuencia', '${fmtNum(_cfg.frequencyMhz)} MHz'],
+      ['Potencia Tx', '${fmtNum(_cfg.txPowerDbm)} dBm'],
+      ['Ganancia Tx', '${fmtNum(_cfg.txGainDbi)} dBi'],
+      ['Ganancia Rx', '${fmtNum(_cfg.rxGainDbi)} dBi'],
+      ['Radio de estudio', '${fmtNum(_cfg.radiusKm)} km'],
+      if (_cfg.model == PropagationModel.logDistance)
+        ['Exponente de pérdida n', fmtNum(_cfg.exponent)],
+      if (isHata) ...[
+        ['Altura Tx', '${fmtNum(_cfg.txHeightM)} m'],
+        ['Altura Rx', '${fmtNum(_cfg.rxHeightM)} m'],
+        ['Entorno', _cfg.environment.label],
+        ['Tamaño de ciudad', _cfg.citySize.label],
+      ],
+    ];
+
+    // 3. Resultados y 4. distribución, calculados a partir de las celdas
+    final total = r?.cells.length ?? 0;
+    final counts = List<int>.filled(5, 0);
+    if (r != null) {
+      for (final c in r.cells) {
+        final v = c.rssiDbm;
+        final i = v >= -65
+            ? 0
+            : v >= -80
+                ? 1
+                : v >= -95
+                    ? 2
+                    : v >= -110
+                        ? 3
+                        : 4;
+        counts[i]++;
+      }
     }
-
-    // PÁGINA 1: PORTADA E INFORMACIÓN GENERAL
-    pdf.addPage(
-      pw.Page(
-        pageFormat: PdfPageFormat.a4,
-        build: (pw.Context context) {
-          return pw.Column(
-            crossAxisAlignment: pw.CrossAxisAlignment.start,
-            children: [
-              pw.Text("PaaS de planificación radioeléctrica",
-                  style: pw.TextStyle(fontSize: 10, color: PdfColors.grey700)),
-              pw.SizedBox(height: 20),
-              pw.Text("INFORME TÉCNICO DE PLANIFICACIÓN RADIOELÉCTRICA",
-                  style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold, color: PdfColors.blue900)),
-              pw.SizedBox(height: 5),
-              pw.Text(_cfg.technology,
-                  style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold, color: PdfColors.grey800)),
-              pw.SizedBox(height: 5),
-              pw.Text("Resultados consolidados de los módulos ejecutados.",
-                  style: pw.TextStyle(fontSize: 10, color: PdfColors.grey600)),
-              pw.SizedBox(height: 20),
-              pw.Table.fromTextArray(
-                border: pw.TableBorder.all(color: PdfColors.grey400, width: 0.5),
-                headerStyle: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 10),
-                cellStyle: const pw.TextStyle(fontSize: 10),
-                data: <List<String>>[
-                  ['Identificador del estudio', studyId],
-                  ['Tenant', '1'],
-                  ['Fecha de creación', nowStr],
-                  ['Última actualización', nowStr],
-                  ['Fecha del informe', nowStr],
-                  ['Estado', 'active'],
-                ],
-              ),
-              pw.SizedBox(height: 20),
-              pw.Text(
-                "Este documento se genera a partir de configuraciones, métricas y artefactos persistentes. Solo se incluyen los módulos que poseen resultados disponibles.",
-                style: pw.TextStyle(fontSize: 9, color: PdfColors.grey700),
-              ),
-              pw.Spacer(),
-              _buildFooter(context),
+    const bands = [
+      '>= -65 dBm',
+      '-65 a -80 dBm',
+      '-80 a -95 dBm',
+      '-95 a -110 dBm',
+      '< -110 dBm',
+    ];
+    final resultRows = r == null
+        ? <List<String>>[]
+        : <List<String>>[
+            ['Resultado', 'Valor'],
+            ['Celdas calculadas', '$total'],
+            ['Radio de cada celda', '${r.cellRadiusM.toStringAsFixed(1)} m'],
+            ['RSSI máximo', '${r.maxRssi.toStringAsFixed(2)} dBm'],
+            ['RSSI mínimo', '${r.minRssi.toStringAsFixed(2)} dBm'],
+            [
+              'Tiempo de cálculo en el dispositivo',
+              calcMs != null ? '${calcMs.toStringAsFixed(1)} ms' : 'N/D'
             ],
-          );
-        },
-      ),
-    );
+            ['Fecha del cálculo', calcAt != null ? _fmtDate(calcAt) : 'N/D'],
+          ];
+    final distRows = <List<String>>[
+      ['Rango RSSI', 'Celdas', '% de celdas'],
+      for (var i = 0; i < 5; i++)
+        [
+          bands[i],
+          '${counts[i]}',
+          total > 0 ? (counts[i] * 100 / total).toStringAsFixed(1) : '0.0'
+        ],
+    ];
 
-    // PÁGINA 2: RESUMEN DEL ESTUDIO
-    pdf.addPage(
-      pw.Page(
-        pageFormat: PdfPageFormat.a4,
-        build: (pw.Context context) {
-          return pw.Column(
-            crossAxisAlignment: pw.CrossAxisAlignment.start,
-            children: [
-              pw.Text("PaaS de planificación radioeléctrica",
-                  style: pw.TextStyle(fontSize: 10, color: PdfColors.grey700)),
-              pw.SizedBox(height: 15),
-              pw.Text("1. Resumen del estudio",
-                  style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold, color: PdfColors.blue900)),
-              pw.SizedBox(height: 10),
-              pw.Table.fromTextArray(
-                border: pw.TableBorder.all(color: PdfColors.grey400, width: 0.5),
-                cellStyle: const pw.TextStyle(fontSize: 10),
-                data: <List<String>>[
-                  ['Nombre', _cfg.technology],
-                  ['Tecnología', _cfg.technology],
-                  ['Modelo de propagación', _cfg.model.label],
-                  ['Entorno', _cfg.environment.label],
-                  ['Frecuencia', '${fmtNum(_cfg.frequencyMhz)} MHz'],
-                  ['Potencia Tx', '${fmtNum(_cfg.txPowerDbm)} dBm'],
-                  ['Ganancia Tx', '${fmtNum(_cfg.txGainDbi)} dBi'],
-                  ['Altura Tx', '${fmtNum(_cfg.txHeightM)} m'],
-                ],
-              ),
-              pw.SizedBox(height: 15),
-              pw.Container(
-                padding: const pw.EdgeInsets.all(8),
-                color: PdfColors.amber100,
-                child: pw.Text(
-                  "Secciones incluidas: Resumen del estudio, Cobertura RF.\nAdvertencia: Todavía no existe una captura real del visor. El PDF usará temporalmente una representación sintética del overlay.",
-                  style: pw.TextStyle(fontSize: 9, color: PdfColors.amber900),
-                ),
-              ),
-              pw.Spacer(),
-              _buildFooter(context),
-            ],
-          );
-        },
-      ),
-    );
+    const limits = [
+      'El cálculo se ejecuta íntegramente en el dispositivo con los modelos '
+          'de propagación trasladados desde la PaaS; no requiere servidor.',
+      'El mapa base (OpenStreetMap) necesita Internet. Sin conexión, el '
+          'cálculo funciona, pero no se muestra el fondo del mapa.',
+      'Los modelos son empíricos: no consideran el relieve del terreno ni '
+          'la línea de vista (LOS).',
+      'Los perfiles de tecnología son valores de referencia.',
+      'Este informe no incluye una captura del mapa.',
+    ];
 
-    // PÁGINA 3: COBERTURA RF Y MAPA SINTÉTICO
     pdf.addPage(
-      pw.Page(
+      pw.MultiPage(
         pageFormat: PdfPageFormat.a4,
-        build: (pw.Context context) {
-          return pw.Column(
-            crossAxisAlignment: pw.CrossAxisAlignment.start,
-            children: [
-              pw.Text("PaaS de planificación radioeléctrica",
-                  style: pw.TextStyle(fontSize: 10, color: PdfColors.grey700)),
-              pw.SizedBox(height: 15),
-              pw.Text("2. Cobertura RF",
-                  style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold, color: PdfColors.blue900)),
-              pw.SizedBox(height: 10),
-              pw.Table.fromTextArray(
-                border: pw.TableBorder.all(color: PdfColors.grey400, width: 0.5),
-                cellStyle: const pw.TextStyle(fontSize: 9),
-                data: <List<String>>[
-                  ['Run', studyId],
-                  ['Modelo', _cfg.model.label],
-                  ['Perfil de rendimiento', 'balanced'],
-                  ['Renderizado', 'direct_overlay'],
-                  ['RSSI mínimo', r != null ? '${r.minRssi.toStringAsFixed(2)} dBm' : 'N/A'],
-                  ['RSSI máximo', r != null ? '${r.maxRssi.toStringAsFixed(2)} dBm' : 'N/A'],
-                  ['LOS aplicado', 'Sí'],
-                  ['Tiempo total', '1240.5 ms'],
-                ],
-              ),
-              pw.SizedBox(height: 12),
-              pw.Container(
-                height: 160,
-                width: double.infinity,
-                decoration: pw.BoxDecoration(
-                  border: pw.Border.all(color: PdfColors.grey400),
-                  color: PdfColors.grey200,
-                ),
-                child: pw.Center(
-                  child: pw.Column(
-                    mainAxisAlignment: pw.MainAxisAlignment.center,
-                    children: [
-                      pw.Text("Mapa de cobertura RF archivado", style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 10)),
-                      pw.SizedBox(height: 8),
-                      pw.Text("Tx: Lat ${_tx.latitude.toStringAsFixed(4)}, Lon ${_tx.longitude.toStringAsFixed(4)}", style: pw.TextStyle(fontSize: 9)),
-                      pw.SizedBox(height: 6),
-                      pw.Text("Celdas calculadas: ${r?.cells.length ?? 0}", style: pw.TextStyle(fontSize: 9, color: PdfColors.blue800)),
-                    ],
-                  ),
-                ),
-              ),
-              pw.SizedBox(height: 5),
-              pw.Text(
-                "Figura 1. Representación sintética de respaldo construida desde el overlay y sus límites geográficos.",
-                style: pw.TextStyle(fontSize: 8, color: PdfColors.grey700),
-                textAlign: pw.TextAlign.center,
-              ),
-              pw.Spacer(),
-              _buildFooter(context),
-            ],
-          );
-        },
-      ),
-    );
-
-    // PÁGINA 4: CONCLUSIONES Y TRAZABILIDAD
-    pdf.addPage(
-      pw.Page(
-        pageFormat: PdfPageFormat.a4,
-        build: (pw.Context context) {
-          return pw.Column(
-            crossAxisAlignment: pw.CrossAxisAlignment.start,
-            children: [
-              pw.Text("PaaS de planificación radioeléctrica",
-                  style: pw.TextStyle(fontSize: 10, color: PdfColors.grey700)),
-              pw.SizedBox(height: 15),
-              pw.Text("3. Conclusiones",
-                  style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold, color: PdfColors.blue900)),
-              pw.SizedBox(height: 10),
-              pw.Bullet(
-                text: "El estudio incluye una cobertura RF archivada y reproducible, vinculada al escenario activo.",
-                style: pw.TextStyle(fontSize: 10),
-              ),
-              pw.SizedBox(height: 20),
-              pw.Text("Trazabilidad",
-                  style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold, color: PdfColors.blue900)),
-              pw.SizedBox(height: 5),
-              pw.Text(
-                "El informe conserva el identificador del estudio, los identificadores de ejecución activos y las métricas persistentes disponibles al momento de la generación. Los formatos JSON y ZIP permiten revisar los datos estructurados utilizados.",
-                style: pw.TextStyle(fontSize: 10, color: PdfColors.grey800),
-              ),
-              pw.Spacer(),
-              _buildFooter(context),
-            ],
-          );
-        },
+        margin: const pw.EdgeInsets.all(32),
+        header: (ctx) => pw.Text(
+            'Planificador Radioeléctrico Móvil - App autónoma',
+            style: pw.TextStyle(fontSize: 9, color: PdfColors.grey700)),
+        footer: (ctx) => pw.Container(
+          alignment: pw.Alignment.centerRight,
+          margin: const pw.EdgeInsets.only(top: 10),
+          child: pw.Text(
+              'Generado en el dispositivo el ${_fmtDate(now)} - '
+              'Página ${ctx.pageNumber} de ${ctx.pagesCount}',
+              style: pw.TextStyle(fontSize: 8, color: PdfColors.grey700)),
+        ),
+        build: (ctx) => [
+          pw.SizedBox(height: 10),
+          pw.Text('INFORME DE COBERTURA RF',
+              style: pw.TextStyle(
+                  fontSize: 16,
+                  fontWeight: pw.FontWeight.bold,
+                  color: PdfColors.blue900)),
+          pw.SizedBox(height: 4),
+          pw.Text('${_cfg.technology} - ${_cfg.model.label}',
+              style: pw.TextStyle(fontSize: 12, color: PdfColors.grey800)),
+          section('1. Datos generales'),
+          table(generalRows),
+          section('2. Parámetros del estudio'),
+          table(paramRows),
+          section('3. Resultados'),
+          if (r == null)
+            pw.Text(
+                'No se ha ejecutado el cálculo. Pulse "Calcular" antes de '
+                'exportar el informe.',
+                style: cellStyle)
+          else ...[
+            table(resultRows),
+            section('4. Distribución del RSSI en el área de estudio'),
+            table(distRows),
+          ],
+          if (warnings.isNotEmpty) ...[
+            section('Advertencias del modelo'),
+            for (final w in warnings) pw.Bullet(text: '$w', style: cellStyle),
+          ],
+          section('Alcance y limitaciones'),
+          for (final t in limits) pw.Bullet(text: t, style: cellStyle),
+        ],
       ),
     );
 
