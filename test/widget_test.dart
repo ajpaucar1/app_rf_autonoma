@@ -1,8 +1,7 @@
 // test/widget_test.dart
 // Validación: la app debe dar los mismos resultados que la PaaS
-// (backend/services/propagation_service.py). Valores de referencia
-// calculados con las fórmulas de la PaaS.
-// Escenario base: d = 5 km, hb = 30 m, hm = 1.5 m.
+// (propagation_service.py y link_budget_service.py). Valores de
+// referencia calculados con las fórmulas de la PaaS.
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:app_rf_autonoma/propagation.dart';
@@ -11,7 +10,7 @@ void main() {
   const d = 5.0;
   const tol = 0.01;
 
-  group('Paridad con la PaaS', () {
+  group('Paridad con la PaaS - propagación', () {
     test('Free Space 900 MHz', () {
       expect(pathLoss(PropagationModel.freeSpace,
               const PropagationParams(frequencyMhz: 900), d),
@@ -87,6 +86,68 @@ void main() {
     });
   });
 
+  group('Paridad con la PaaS - balance de enlace (Sigfox, 5 km)', () {
+    const sigfox = PropagationParams(frequencyMhz: 902);
+    const link = LinkParams(
+      txPowerDbm: 22,
+      txGainDbi: 3,
+      rxGainDbi: 3,
+      sensitivityDbm: -126,
+      requiredMarginDb: 10,
+    );
+
+    test('Free Space: Excelente', () {
+      final b = linkBudget(PropagationModel.freeSpace, sigfox, link, d);
+      expect(b.eirpDbm, closeTo(25.00, tol));
+      expect(b.pathLossDb, closeTo(105.52, tol));
+      expect(b.receivedPowerDbm, closeTo(-77.52, tol));
+      expect(b.fadeMarginDb, closeTo(48.48, tol));
+      expect(b.maxPathLossDb, closeTo(144.00, tol));
+      expect(b.status, LinkStatus.excelente);
+    });
+
+    test('Okumura-Hata: Crítico', () {
+      final b = linkBudget(PropagationModel.okumuraHata, sigfox, link, d);
+      expect(b.pathLossDb, closeTo(151.05, tol));
+      expect(b.receivedPowerDbm, closeTo(-123.05, tol));
+      expect(b.fadeMarginDb, closeTo(2.95, tol));
+      expect(b.budgetMarginDb, closeTo(-7.05, tol));
+      expect(b.status, LinkStatus.critico);
+    });
+
+    test('Clasificación del enlace (classify_link)', () {
+      expect(classifyLink(-0.1, 10), LinkStatus.noViable);
+      expect(classifyLink(0, 10), LinkStatus.critico);
+      expect(classifyLink(9.9, 10), LinkStatus.critico);
+      expect(classifyLink(10, 10), LinkStatus.viable);
+      expect(classifyLink(19.9, 10), LinkStatus.viable);
+      expect(classifyLink(20, 10), LinkStatus.excelente);
+    });
+  });
+
+  group('Catálogo de tecnologías de la PaaS', () {
+    test('Contiene las 15 tecnologías', () {
+      expect(kTechCatalog.length, 15);
+    });
+
+    test('LTE 1800 usa 17 dBi y -98 dBm', () {
+      final t = findTechnology('LTE 1800')!;
+      expect(t.txGainDbi, 17);
+      expect(t.sensitivityDbm, -98);
+    });
+
+    test('Aviso si la frecuencia sale del rango de Sigfox', () {
+      final w = techWarnings('Sigfox',
+          frequencyMhz: 950,
+          txPowerDbm: 22,
+          txHeightM: 30,
+          rxHeightM: 1.5,
+          txGainDbi: 3,
+          rxGainDbi: 3);
+      expect(w.length, 1);
+    });
+  });
+
   group('Robustez', () {
     test('La celda del transmisor (d = 0) da un valor finito', () {
       expect(pathLoss(PropagationModel.freeSpace,
@@ -94,19 +155,21 @@ void main() {
           .isFinite, isTrue);
     });
 
-    test('La cobertura genera celdas y RSSI ordenados', () {
+    test('La cobertura clasifica todas las celdas', () {
       final r = computeCoverage(
         txLat: -0.18,
         txLon: -78.48,
         radiusKm: 2,
-        txPowerDbm: 20,
-        txGainDbi: 3,
-        rxGainDbi: 4,
         model: PropagationModel.logDistance,
         params: const PropagationParams(frequencyMhz: 2400),
+        link: const LinkParams(
+            txPowerDbm: 20, txGainDbi: 3, rxGainDbi: 3, sensitivityDbm: -90),
       );
       expect(r.cells, isNotEmpty);
       expect(r.maxRssi, greaterThanOrEqualTo(r.minRssi));
+      final sum = r.statusCounts.values.fold<int>(0, (a, b) => a + b);
+      expect(sum, r.cells.length);
+      expect(r.usefulPct, inInclusiveRange(0, 100));
     });
   });
 }
