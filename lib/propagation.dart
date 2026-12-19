@@ -1,13 +1,18 @@
 // lib/propagation.dart
 // ---------------------------------------------------------------
 // Modelos de propagación y cálculo de cobertura (Dart puro, sin Flutter).
-// Equivale a los modelos clásicos de la PaaS: Free Space, Log-Distance,
-// Okumura-Hata y COST-231 Hata. Distancias en km, frecuencias en MHz.
+// Traslado fiel de backend/services/propagation_service.py de la PaaS:
+// Free Space, Log-Distance, Okumura-Hata y COST-231 Hata.
+// Distancias en km, frecuencias en MHz, alturas en m sobre el terreno.
 // ---------------------------------------------------------------
 
 import 'dart:math';
 
 double _log10(double x) => log(x) / ln10;
+
+/// Distancia mínima usada en el cálculo (1 m). La PaaS no admite d <= 0;
+/// se aplica solo a la celda que coincide con el transmisor.
+const double kMinDistanceKm = 0.001;
 
 enum PropagationModel {
   freeSpace('Free Space'),
@@ -19,8 +24,10 @@ enum PropagationModel {
   const PropagationModel(this.label);
 }
 
+/// Mismos entornos que normalize_environment() de la PaaS.
 enum Environment {
   urbano('Urbano'),
+  metropolitano('Metropolitano'),
   suburbano('Suburbano'),
   rural('Rural');
 
@@ -28,6 +35,8 @@ enum Environment {
   const Environment(this.label);
 }
 
+/// La PaaS solo distingue "grande" y "mediana"; "pequeña" se trata
+/// como mediana (igual que normalize_city_size()).
 enum CitySize {
   pequena('Pequeña'),
   mediana('Mediana'),
@@ -61,42 +70,38 @@ class PropagationParams {
   });
 }
 
-// ---------------- Fórmulas ----------------
+// ---------------- Fórmulas (idénticas a la PaaS) ----------------
 
-/// FSPL (dB) = 32.45 + 20 log10(f_MHz) + 20 log10(d_km)
+/// FSPL (dB) = 32.44 + 20 log10(f_MHz) + 20 log10(d_km)
 double freeSpaceLoss(double fMhz, double dKm) =>
-    32.45 + 20 * _log10(fMhz) + 20 * _log10(dKm);
+    32.44 + 20 * _log10(fMhz) + 20 * _log10(dKm);
 
 /// PL(d) = PL(d0) + 10 n log10(d / d0)
 double logDistanceLoss(PropagationParams p, double dKm) {
   final d0 = p.referenceDistanceKm;
   final pl0 = p.referenceLossDb ?? freeSpaceLoss(p.frequencyMhz, d0);
-  final d = dKm < d0 ? d0 : dKm; // no extrapolar por debajo de d0
-  return pl0 + 10 * p.pathLossExponent * _log10(d / d0);
+  return pl0 + 10 * p.pathLossExponent * _log10(dKm / d0);
 }
 
-/// Corrección de antena móvil para ciudad pequeña/mediana.
-double _aHmMedium(double fMhz, double hm) =>
-    (1.1 * _log10(fMhz) - 0.7) * hm - (1.56 * _log10(fMhz) - 0.8);
-
-/// Corrección de antena móvil para ciudad grande (Okumura-Hata).
-double _aHmLarge(double fMhz, double hm) {
-  if (fMhz <= 300) {
-    final x = _log10(1.54 * hm);
-    return 8.29 * x * x - 1.1;
+/// Corrección de antena móvil a(hm), igual que mobile_antenna_correction_db.
+/// Depende solo del tamaño de ciudad.
+double mobileAntennaCorrection(double fMhz, double hm, CitySize city) {
+  if (city == CitySize.grande) {
+    if (fMhz <= 300) {
+      final x = _log10(1.54 * hm);
+      return 8.29 * x * x - 1.1;
+    }
+    final x = _log10(11.75 * hm);
+    return 3.2 * x * x - 4.97;
   }
-  final x = _log10(11.75 * hm);
-  return 3.2 * x * x - 4.97;
+  return (1.1 * _log10(fMhz) - 0.7) * hm - (1.56 * _log10(fMhz) - 0.8);
 }
 
 double okumuraHataLoss(PropagationParams p, double dKm) {
   final f = p.frequencyMhz;
   final hb = p.txHeightM;
   final lf = _log10(f);
-  final aHm = (p.environment == Environment.urbano &&
-          p.citySize == CitySize.grande)
-      ? _aHmLarge(f, p.rxHeightM)
-      : _aHmMedium(f, p.rxHeightM);
+  final aHm = mobileAntennaCorrection(f, p.rxHeightM, p.citySize);
 
   final urban = 69.55 +
       26.16 * lf -
@@ -104,35 +109,35 @@ double okumuraHataLoss(PropagationParams p, double dKm) {
       aHm +
       (44.9 - 6.55 * _log10(hb)) * _log10(dKm);
 
-  if (p.environment == Environment.suburbano) {
-    final x = _log10(f / 28);
-    return urban - 2 * x * x - 5.4;
+  switch (p.environment) {
+    case Environment.urbano:
+    case Environment.metropolitano:
+      return urban;
+    case Environment.suburbano:
+      final x = _log10(f / 28);
+      return urban - 2 * x * x - 5.4;
+    case Environment.rural:
+      return urban - 4.78 * lf * lf + 18.33 * lf - 40.94;
   }
-  if (p.environment == Environment.rural) {
-    return urban - 4.78 * lf * lf + 18.33 * lf - 40.94;
-  }
-  return urban;
 }
 
 double cost231HataLoss(PropagationParams p, double dKm) {
   final f = p.frequencyMhz;
   final hb = p.txHeightM;
-  // Cm = 3 dB solo en centros metropolitanos.
-  final cm = (p.environment == Environment.urbano &&
-          p.citySize == CitySize.grande)
-      ? 3.0
-      : 0.0;
+  final aHm = mobileAntennaCorrection(f, p.rxHeightM, p.citySize);
+  // Cm = 3 dB solo en entorno metropolitano (igual que la PaaS).
+  final cm = p.environment == Environment.metropolitano ? 3.0 : 0.0;
   return 46.3 +
       33.9 * _log10(f) -
       13.82 * _log10(hb) -
-      _aHmMedium(f, p.rxHeightM) +
+      aHm +
       (44.9 - 6.55 * _log10(hb)) * _log10(dKm) +
       cm;
 }
 
 /// Pérdida de trayecto (dB) según el modelo elegido.
 double pathLoss(PropagationModel model, PropagationParams p, double dKm) {
-  final d = dKm < 0.001 ? 0.001 : dKm;
+  final d = dKm < kMinDistanceKm ? kMinDistanceKm : dKm;
   switch (model) {
     case PropagationModel.freeSpace:
       return freeSpaceLoss(p.frequencyMhz, d);
@@ -145,7 +150,7 @@ double pathLoss(PropagationModel model, PropagationParams p, double dKm) {
   }
 }
 
-/// Avisos de rango de validez nominal de Hata / COST-231.
+/// Avisos de rango de validez nominal (mismos rangos que la PaaS).
 List<String> rangeWarnings(
   PropagationModel model,
   PropagationParams p,
@@ -159,6 +164,9 @@ List<String> rangeWarnings(
   } else if (model == PropagationModel.cost231Hata) {
     if (p.frequencyMhz < 1500 || p.frequencyMhz > 2000) {
       out.add('COST-231 es válido de 1500 a 2000 MHz (usas ${p.frequencyMhz.toStringAsFixed(0)}).');
+    }
+    if (p.environment == Environment.rural) {
+      out.add('COST-231 está orientado a entornos urbanos/suburbanos; el resultado rural es una extrapolación.');
     }
   } else {
     return out;
