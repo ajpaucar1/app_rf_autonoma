@@ -148,6 +148,53 @@ void main() {
     });
   });
 
+  group('Validación de entradas (mismas reglas que la PaaS)', () {
+    List<String> check({
+      double? f = 900,
+      double? radius = 5,
+      double? loss = 0,
+      double? margin = 10,
+      double? hb = 30,
+    }) =>
+        inputErrors(
+          frequencyMhz: f,
+          txPowerDbm: 22,
+          txGainDbi: 3,
+          rxGainDbi: 3,
+          radiusKm: radius,
+          sensitivityDbm: -126,
+          requiredMarginDb: margin,
+          txLossesDb: loss,
+          rxLossesDb: 0,
+          additionalLossesDb: 0,
+          txHeightM: hb,
+        );
+
+    test('Datos válidos: sin errores', () {
+      expect(check(), isEmpty);
+    });
+
+    test('Rechaza frecuencia 0 o negativa', () {
+      expect(check(f: 0), isNotEmpty);
+      expect(check(f: -900), isNotEmpty);
+    });
+
+    test('Rechaza texto no numérico', () {
+      expect(check(f: null), isNotEmpty);
+    });
+
+    test('Rechaza pérdidas y margen negativos', () {
+      expect(check(loss: -1), isNotEmpty);
+      expect(check(margin: -5), isNotEmpty);
+    });
+
+    test('Rechaza altura 0 y radio fuera de rango', () {
+      expect(check(hb: 0), isNotEmpty);
+      expect(check(radius: 0), isNotEmpty);
+      expect(check(radius: 80), isNotEmpty);
+    });
+  });
+
   group('Robustez', () {
     test('La celda del transmisor (d = 0) da un valor finito', () {
       expect(pathLoss(PropagationModel.freeSpace,
