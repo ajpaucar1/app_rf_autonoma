@@ -1,4 +1,6 @@
 // lib/main.dart
+import 'dart:io' show InternetAddress;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
@@ -147,8 +149,30 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
   bool _byStatus = true; // colorear por estado del enlace (true) o por RSSI
   double? _calcMs; // tiempo real de cálculo en el dispositivo
   DateTime? _calcAt; // momento del último cálculo
+  bool? _online; // null = aún no comprobado
+
+  @override
+  void initState() {
+    super.initState();
+    _checkConnection();
+  }
+
+  /// Comprueba si hay Internet (necesario solo para el mapa base).
+  /// El cálculo de cobertura no depende de esto.
+  Future<void> _checkConnection() async {
+    bool ok;
+    try {
+      final r = await InternetAddress.lookup('tile.openstreetmap.org')
+          .timeout(const Duration(seconds: 3));
+      ok = r.isNotEmpty && r.first.rawAddress.isNotEmpty;
+    } catch (_) {
+      ok = false;
+    }
+    if (mounted) setState(() => _online = ok);
+  }
 
   void _calculate() {
+    _checkConnection();
     final sw = Stopwatch()..start();
     final r = computeCoverage(
       txLat: _tx.latitude,
@@ -204,6 +228,7 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
     final r = _result;
     final calcMs = _calcMs;
     final calcAt = _calcAt;
+    final online = _online;
     final now = DateTime.now();
     final pdf = pw.Document();
     final warnings = _cfg.warnings();
@@ -242,6 +267,12 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
             'Lon ${_tx.longitude.toStringAsFixed(5)}'
       ],
       ['Ejecución del cálculo', 'Local en el dispositivo (sin servidor)'],
+      [
+        'Conexión a Internet (última comprobación)',
+        online == null
+            ? 'No comprobada'
+            : (online ? 'Disponible' : 'Sin conexión')
+      ],
     ];
 
     // 2. Parámetros realmente usados
@@ -558,6 +589,24 @@ class _CoberturaRFScreenState extends State<CoberturaRFScreen> {
                   style: TextStyle(fontSize: 11)),
             ),
           ),
+          if (_online == false)
+            Positioned(
+              top: 36,
+              left: 8,
+              right: 150,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                decoration: BoxDecoration(
+                  color: Colors.red.shade700.withAlpha(235),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: const Text(
+                    'Sin conexión: el cálculo funciona en el dispositivo; '
+                    'el fondo del mapa puede no cargar.',
+                    style: TextStyle(fontSize: 11, color: Colors.white)),
+              ),
+            ),
           if (_result != null)
             Positioned(
                 top: 8, right: 8, child: _Legend(byStatus: _byStatus)),
@@ -685,23 +734,64 @@ class _ConfigSheetState extends State<ConfigSheet> {
     super.dispose();
   }
 
-  double _read(TextEditingController c, double fallback) =>
-      double.tryParse(c.text.trim().replaceAll(',', '.')) ?? fallback;
+  List<String> _errors = const [];
 
+  /// Devuelve null si el texto no es un número válido.
+  double? _parse(TextEditingController c) {
+    final v = double.tryParse(c.text.trim().replaceAll(',', '.'));
+    return (v != null && v.isFinite) ? v : null;
+  }
+
+  /// Lee los campos, valida (mismas reglas que la PaaS) y actualiza cfg
+  /// solo con los valores numéricos válidos.
   void _apply() {
-    cfg.frequencyMhz = _read(_freq, cfg.frequencyMhz);
-    cfg.txPowerDbm = _read(_power, cfg.txPowerDbm);
-    cfg.txGainDbi = _read(_gtx, cfg.txGainDbi);
-    cfg.rxGainDbi = _read(_grx, cfg.rxGainDbi);
-    cfg.radiusKm = _read(_radius, cfg.radiusKm).clamp(0.05, 50.0).toDouble();
-    cfg.exponent = _read(_n, cfg.exponent);
-    cfg.txHeightM = _read(_hb, cfg.txHeightM);
-    cfg.rxHeightM = _read(_hm, cfg.rxHeightM);
-    cfg.sensitivityDbm = _read(_sens, cfg.sensitivityDbm);
-    cfg.requiredMarginDb = _read(_mreq, cfg.requiredMarginDb);
-    cfg.txLossesDb = _read(_ltx, cfg.txLossesDb);
-    cfg.rxLossesDb = _read(_lrx, cfg.rxLossesDb);
-    cfg.additionalLossesDb = _read(_ladic, cfg.additionalLossesDb);
+    final isHata = cfg.model == PropagationModel.okumuraHata ||
+        cfg.model == PropagationModel.cost231Hata;
+    final isLogDistance = cfg.model == PropagationModel.logDistance;
+
+    final fq = _parse(_freq);
+    final ptx = _parse(_power);
+    final gt = _parse(_gtx);
+    final gr = _parse(_grx);
+    final rad = _parse(_radius);
+    final n = _parse(_n);
+    final hb = _parse(_hb);
+    final hm = _parse(_hm);
+    final s = _parse(_sens);
+    final mr = _parse(_mreq);
+    final lt = _parse(_ltx);
+    final lr = _parse(_lrx);
+    final la = _parse(_ladic);
+
+    _errors = inputErrors(
+      frequencyMhz: fq,
+      txPowerDbm: ptx,
+      txGainDbi: gt,
+      rxGainDbi: gr,
+      radiusKm: rad,
+      sensitivityDbm: s,
+      requiredMarginDb: mr,
+      txLossesDb: lt,
+      rxLossesDb: lr,
+      additionalLossesDb: la,
+      pathLossExponent: isLogDistance ? n : 3.0,
+      txHeightM: isHata ? hb : 30.0,
+      rxHeightM: isHata ? hm : 1.5,
+    );
+
+    if (fq != null) cfg.frequencyMhz = fq;
+    if (ptx != null) cfg.txPowerDbm = ptx;
+    if (gt != null) cfg.txGainDbi = gt;
+    if (gr != null) cfg.rxGainDbi = gr;
+    if (rad != null) cfg.radiusKm = rad;
+    if (n != null) cfg.exponent = n;
+    if (hb != null) cfg.txHeightM = hb;
+    if (hm != null) cfg.rxHeightM = hm;
+    if (s != null) cfg.sensitivityDbm = s;
+    if (mr != null) cfg.requiredMarginDb = mr;
+    if (lt != null) cfg.txLossesDb = lt;
+    if (lr != null) cfg.rxLossesDb = lr;
+    if (la != null) cfg.additionalLossesDb = la;
   }
 
   void _selectTech(String tech) {
@@ -860,6 +950,13 @@ class _ConfigSheetState extends State<ConfigSheet> {
                 'PLmax ${cfg.toLink().maxPathLossDb.toStringAsFixed(1)} dB',
                 style: const TextStyle(
                     fontSize: 12, fontWeight: FontWeight.w600)),
+            for (final err in _errors)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text('✖ $err',
+                    style: TextStyle(
+                        fontSize: 12, color: Colors.red.shade700)),
+              ),
             const SizedBox(height: 16),
             Row(
               children: [
@@ -872,10 +969,9 @@ class _ConfigSheetState extends State<ConfigSheet> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: ElevatedButton(
-                    onPressed: () {
-                      _apply();
-                      Navigator.pop(context, cfg);
-                    },
+                    onPressed: _errors.isEmpty
+                        ? () => Navigator.pop(context, cfg)
+                        : null,
                     child: const Text('Generar mapa'),
                   ),
                 ),
