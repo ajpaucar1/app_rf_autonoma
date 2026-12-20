@@ -403,6 +403,63 @@ List<String> techWarnings(
   return out;
 }
 
+// ---------------- Validación de entradas ----------------
+
+/// Errores que impiden calcular (mismas reglas que la PaaS: frecuencia,
+/// distancia, alturas y exponente > 0; pérdidas y margen >= 0).
+/// Un valor null significa que el texto introducido no es un número.
+List<String> inputErrors({
+  required double? frequencyMhz,
+  required double? txPowerDbm,
+  required double? txGainDbi,
+  required double? rxGainDbi,
+  required double? radiusKm,
+  required double? sensitivityDbm,
+  required double? requiredMarginDb,
+  required double? txLossesDb,
+  required double? rxLossesDb,
+  required double? additionalLossesDb,
+  double? pathLossExponent = 3.0,
+  double? txHeightM = 30.0,
+  double? rxHeightM = 1.5,
+  double maxRadiusKm = 50.0,
+}) {
+  final e = <String>[];
+  bool isNumber(double? v, String name) {
+    if (v == null || !v.isFinite) {
+      e.add('$name debe ser un número.');
+      return false;
+    }
+    return true;
+  }
+
+  void positive(double? v, String name) {
+    if (isNumber(v, name) && v! <= 0) e.add('$name debe ser mayor que cero.');
+  }
+
+  void nonNegative(double? v, String name) {
+    if (isNumber(v, name) && v! < 0) e.add('$name no puede ser negativo.');
+  }
+
+  positive(frequencyMhz, 'La frecuencia');
+  positive(radiusKm, 'El radio de estudio');
+  if (radiusKm != null && radiusKm.isFinite && radiusKm > maxRadiusKm) {
+    e.add('El radio de estudio no puede superar ${_g(maxRadiusKm)} km.');
+  }
+  isNumber(txPowerDbm, 'La potencia Tx');
+  isNumber(txGainDbi, 'La ganancia Tx');
+  isNumber(rxGainDbi, 'La ganancia Rx');
+  isNumber(sensitivityDbm, 'La sensibilidad');
+  nonNegative(requiredMarginDb, 'El margen requerido');
+  nonNegative(txLossesDb, 'Las pérdidas Tx');
+  nonNegative(rxLossesDb, 'Las pérdidas Rx');
+  nonNegative(additionalLossesDb, 'Las pérdidas adicionales');
+  positive(pathLossExponent, 'El exponente n');
+  positive(txHeightM, 'La altura Tx');
+  positive(rxHeightM, 'La altura Rx');
+  return e;
+}
+
 // ---------------- Cobertura ----------------
 
 class CoverageCell {
